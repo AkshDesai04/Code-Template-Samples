@@ -6,6 +6,9 @@ code — these are things you execute.
 ## Contents
 
 - **`test_script.py`** — parallel throughput harness.
+- **`test_ollama.py`** and **`ollama_test_cases.py`** — a manual check of the Ollama provider
+  against a local server (text, structured output, streaming, vision, embeddings, and an
+  automatic model download).
 - **`__init__.py`** — empty.
 
 ## `test_script.py`
@@ -35,9 +38,10 @@ which is the contract `parallel_execute` expects.
 
 - **It makes 1000 real API calls.** At the default `FileSummaryPrompt` model
   (`openai/o3-mini-2025-01-31`) that is real money. Lower `total_calls` first.
-- **Retries multiply.** Each provider retries 3× internally, the router walks a 3-model
-  chain, and `parallel_execute` adds `max_retries=1` on top. A fully failing call can
-  make well over a dozen requests.
+- **Retries multiply.** Each model is attempted up to `max_retries` (3) times, the router
+  walks a 4-model chain (the primary plus the three default Gemini fallbacks), and
+  `parallel_execute` adds `max_retries=1` on top. A fully failing call can make well over a
+  dozen requests.
 - **`max_threads=20`** is deliberate — the default of `0` would spawn one thread per
   item, i.e. 1000 threads. The inline comment explains it balances speed against API
   stability.
@@ -45,21 +49,25 @@ which is the contract `parallel_execute` expects.
   passing it is strongly advisable against a metered API.
 - **`results/` is written relative to the current working directory**, so where output
   lands depends on where you ran it from.
-- **`results/` is written relative to the current working directory**, so where output
-  lands depends on where you ran it from.
 - The cost tracker prints its full itemized summary at exit, which for 1000 calls is a
   very long table.
 
-## Related scripts outside this directory
+## `test_ollama.py`
 
-One lives at the project root rather than here:
+```bash
+python -m core.scripts.test_ollama
+```
 
-- **`repro_stream.py`** — minimal streaming repro. Forces `stream = True` on a
-  `FileSummaryPrompt`, then checks whether the response is a generator and drains it.
-  Its chunk handling assumes Ollama's dict shape and prints a placeholder for anything
-  else, so it is most useful against a local model.
-- Note: The root `model_router.py` file previously present was an unused stub that
-  shadowed `core.llm_models.router.ModelRouter` and was removed.
+Runs the cases in `ollama_test_cases.py` against `OLLAMA_URL` (default
+`http://localhost:11434`) with models such as `qwen3.5:2b`, `qwen3-vl:2b` and
+`qwen3-embedding:8b-fp16`. Each case reports pass or fail and the cost tracker prints its table
+at exit. These are not pytest tests and need the models installed.
+
+The last case downloads `gemma3:1b` if it is missing. Ollama no longer pulls models on its own:
+that case only succeeds when `OLLAMA_AUTO_PULL=true` (or `1`, `yes`) is set in the environment
+or `.env`, or when the model is already installed.
+
+For automated checks use the offline pytest suite (`tests/`), which needs no server and no keys.
 
 ## Adding a script
 

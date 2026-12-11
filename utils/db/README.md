@@ -16,10 +16,10 @@ This package provides a unified abstract interface (`BaseDatabaseConnector`), a 
 
 | Module / Directory | Class / Functions | Description |
 |---|---|---|
-| [`base.py`](file:///e:/Code/Personal/LLM-Project-Template/utils/db/base.py) | `BaseDatabaseConnector` | Abstract Base Class defining standard query execution, transaction management, and vector CRUD signatures. |
-| [`router.py`](file:///e:/Code/Personal/LLM-Project-Template/utils/db/router.py) | `DatabaseRouter` | Unified factory entry point resolving dialect aliases (`postgres`, `postgresql`, `pg`, `mysql`, `sqlite`) or connection URIs. |
-| [`helpers.py`](file:///e:/Code/Personal/LLM-Project-Template/utils/db/helpers.py) | `rows_to_dicts`, `execute_sql_query`, `execute_sql_non_query`, `execute_sql_many` | Low-level SQL helper routines with normalized `rowcount` reporting across drivers. |
-| [`vector_utils.py`](file:///e:/Code/Personal/LLM-Project-Template/utils/db/vector_utils.py) | `dot_product`, `cosine_similarity`, `l2_distance`, `generic_vector_search`, etc. | Offline vector math, similarity scoring, ranking algorithms, and generic fallback table CRUD operations. |
+| [`base.py`](base.py) | `BaseDatabaseConnector` | Abstract Base Class defining standard query execution, transaction management, and vector CRUD signatures. |
+| [`router.py`](router.py) | `DatabaseRouter` | Unified factory entry point resolving dialect aliases (`postgres`, `postgresql`, `pg`, `mysql`, `sqlite`) or connection URIs. |
+| [`helpers.py`](helpers.py) | `rows_to_dicts`, `execute_sql_query`, `execute_sql_non_query`, `execute_sql_many` | Low-level SQL helper routines with normalized `rowcount` reporting across drivers. |
+| [`vector_utils.py`](vector_utils.py) | `dot_product`, `cosine_similarity`, `l2_distance`, `generic_vector_search`, etc. | Offline vector math, similarity scoring, ranking algorithms, and generic fallback table CRUD operations. |
 | `postgres/` | `PostgreSQLConnector`, `PostgreSQLVectorHandler` | PostgreSQL connector with native `pgvector` support, division-by-zero handling, and automatic transaction rollback on fallback. |
 | `mysql/` | `MySQLConnector`, `MySQLVectorHandler` | MySQL connector with connection URI query parameter parsing (`parse_qs`) and JSON-based vector storage fallback. |
 | `sqlite/` | `SQLiteConnector`, `SQLiteVectorHandler` | SQLite connector with shared in-memory database support (`file::memory:?cache=shared`) and text-encoded vector storage fallback. |

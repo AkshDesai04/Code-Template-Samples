@@ -8,15 +8,10 @@ import pytest
 
 from core.modules.base import (
     DEFAULT_CANDIDATE_COUNT,
-    DEFAULT_FREQUENCY_PENALTY,
-    DEFAULT_LOGPROBS,
+    DEFAULT_MAX_RETRIES,
+    DEFAULT_MAX_TOOL_ROUNDS,
     DEFAULT_MODELS,
-    DEFAULT_PRESENCE_PENALTY,
-    DEFAULT_RESPONSE_MIME_TYPE,
     DEFAULT_STREAM,
-    DEFAULT_TEMPERATURE,
-    DEFAULT_TOP_K,
-    DEFAULT_TOP_P,
     Base,
 )
 
@@ -35,15 +30,22 @@ def test_base_default_values():
     assert module.structure is None
     assert module.model is None
     assert module.models == DEFAULT_MODELS
-    assert module.temperature == DEFAULT_TEMPERATURE
-    assert module.top_p == DEFAULT_TOP_P
-    assert module.top_k == DEFAULT_TOP_K
-    assert module.presence_penalty == DEFAULT_PRESENCE_PENALTY
-    assert module.frequency_penalty == DEFAULT_FREQUENCY_PENALTY
-    assert module.response_mime_type == DEFAULT_RESPONSE_MIME_TYPE
     assert module.stream == DEFAULT_STREAM
-    assert module.logprobs == DEFAULT_LOGPROBS
     assert module.candidate_count == DEFAULT_CANDIDATE_COUNT
+    assert module.max_retries == DEFAULT_MAX_RETRIES
+    assert module.max_tool_rounds == DEFAULT_MAX_TOOL_ROUNDS
+    assert module.messages is None
+    assert module.provider_options == {}
+
+
+@pytest.mark.llm
+@pytest.mark.unit
+def test_base_leaves_provider_defaults_unset():
+    """Sampling is opt-in: several current models reject these parameters."""
+    module = Base()
+    for field_name in ("temperature", "top_p", "top_k", "presence_penalty", "frequency_penalty",
+                       "logprobs", "response_mime_type", "max_tokens", "seed"):
+        assert getattr(module, field_name) is None
 
 
 @pytest.mark.llm

@@ -12,10 +12,10 @@ There is no `__init__.py`; this is a data directory, not a package.
 
 ## How prompts are loaded
 
-`read_prompt` in `utils/file_ops.py`:
+`read_prompt` in `utils/io/file_ops.py`:
 
 ```python
-from utils.file_ops import read_prompt
+from utils.io import read_prompt
 
 text = read_prompt('test_prompt')   # loads core/prompts/test_prompt.txt
 ```

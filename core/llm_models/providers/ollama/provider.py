@@ -1,75 +1,94 @@
 """
-Ollama Provider Implementation.
+Ollama provider: local models and Ollama Cloud behind the neutral contract.
 """
 
-import time
-from typing import Optional, List, Any, Union
+from typing import Any, Iterator, List, Optional, Union
 
 from utils.logging import get_logger
-from utils.env import get_secret
 from core.llm_models.base_provider import LLMProvider
-from core.llm_models.cost_tracker import cost_tracker
-from core.llm_models.providers.ollama.media_handler import process_ollama_media
-from core.llm_models.providers.ollama.response_handler import generate_ollama_response
+from core.llm_models.capabilities import Capability
+from core.llm_models.client_cache import fingerprint, get_client
+from core.llm_models.errors import LLMError
+from core.llm_models.model_names import strip_provider_prefix
+from core.llm_models.providers.ollama import models
+from core.llm_models.providers.ollama.config import (
+    PROVIDER_NAME, load_sdk, resolve_api_key, resolve_host,
+)
+from core.llm_models.providers.ollama.error_map import translate_error
+from core.llm_models.providers.ollama.request_builder import build_chat_args
+from core.llm_models.providers.ollama.response_handler import parse_response, stream_events
+from core.llm_models.retry import call_with_retry
+from core.llm_models.schemas import GenerationRequest, LLMResponse, ModelInfo, StreamEvent
+from core.llm_models.timeouts import client_timeout_seconds
 from core.modules.base import Base as BaseModule
 
 logger = get_logger("OllamaProvider")
 
-DEFAULT_OLLAMA_URL: str = "http://localhost:11434"
-DEFAULT_OLLAMA_KEY: str = "local-key"
+AUTHORIZATION_HEADER: str = "Authorization"
 
 
 class OllamaProvider(LLMProvider):
+    name = PROVIDER_NAME
+    inline_reasoning_tags = True
+    # Documents and video are supported by converting them to text and frames locally.
+    capabilities = frozenset({
+        Capability.CHAT, Capability.STREAMING, Capability.STRUCTURED_OUTPUT, Capability.TOOLS,
+        Capability.NATIVE_TOOLS, Capability.REASONING, Capability.LOGPROBS, Capability.VISION,
+        Capability.DOCUMENT_INPUT, Capability.VIDEO_INPUT, Capability.EMBEDDINGS, Capability.MODEL_LISTING,
+    })
+
     def __init__(self, api_key: Optional[str], base: BaseModule):
-        api_key = api_key or get_secret("OLLAMA_KEY", raise_error=False) or DEFAULT_OLLAMA_KEY
-        super().__init__(api_key, base)
-        ollama_url = get_secret("OLLAMA_URL", raise_error=False) or DEFAULT_OLLAMA_URL
-        logger.info(f"Initializing Ollama client with host: {ollama_url}")
+        super().__init__(resolve_api_key(api_key), base)
+        self.host = resolve_host()
+        self.client = get_client(PROVIDER_NAME, fingerprint(self.host, self.api_key), self._create_client)
+
+    def _create_client(self) -> Any:
+        sdk = load_sdk()
+        # A bearer token is how Ollama Cloud and authenticating reverse proxies expect to be called.
+        headers = {AUTHORIZATION_HEADER: f"Bearer {self.api_key}"} if self.api_key else None
+        # The SDK's default is no timeout at all; this bounds every call (chat,
+        # embeddings, listings, pulls). It is passed through to httpx.Client.
+        return sdk.Client(host=self.host, headers=headers, timeout=client_timeout_seconds())
+
+    def _generate(self, request: GenerationRequest) -> LLMResponse:
+        arguments = build_chat_args(request)
+        response = models.with_auto_pull(self.client, request.model, lambda: self.client.chat(**arguments))
+        return parse_response(response, request.model)
+
+    def _stream(self, request: GenerationRequest) -> Iterator[StreamEvent]:
+        chunks = models.open_chat_stream(self.client, build_chat_args(request))
+        yield from stream_events(chunks, request.model)
+
+    def translate_error(self, error: Exception) -> LLMError:
+        return translate_error(error, self.host)
+
+    def embed_content(self, text: Union[str, List[str]], model: Optional[str] = None, dimensions: Optional[int] = None,
+                      task_type: Optional[str] = None, **kwargs: Any) -> Union[List[float], List[List[float]]]:
+        """``dimensions`` truncates the vectors on models that support it; Ollama has no ``task_type``."""
+        if task_type is not None:
+            logger.debug("Ollama embeddings have no task_type; ignoring it.")
+        texts = [text] if isinstance(text, str) else list(text)
+        target = strip_provider_prefix(model or self.model_name)
+        vectors = call_with_retry(
+            lambda: models.embed(self.client, target, texts, dimensions=dimensions, **kwargs),
+            translate=self.translate_error, description=f"{PROVIDER_NAME}/{target} embed",
+        )
+        return vectors[0] if isinstance(text, str) else vectors
+
+    def list_models(self) -> List[ModelInfo]:
+        return self._translated(lambda: models.list_models(self.client))
+
+    def running_models(self) -> List[ModelInfo]:
+        return self._translated(lambda: models.running_models(self.client))
+
+    def pull_model(self, name: str) -> str:
+        """Explicit operator action, so it works regardless of OLLAMA_AUTO_PULL."""
+        return self._translated(lambda: models.pull_model(self.client, name))
+
+    def _translated(self, operation: Any) -> Any:
         try:
-            from ollama import Client
-            self.client = Client(host=ollama_url)
-        except ImportError:
-            self.client = None
-
-    def model_response(self, module: Any, uploaded_file: Optional[Any] = None, system_prompt: Optional[str] = None, **kwargs) -> Any:
-        if self.client is None:
-            raise ImportError("ollama package is not installed. Please install 'ollama' package to use OllamaProvider.")
-        return generate_ollama_response(self, module, uploaded_file, system_prompt, **kwargs)
-
-    def upload_media(self, file_bytes: bytes, mime_type: str) -> Any:
-        return process_ollama_media(file_bytes, mime_type)
-
-    def embed_content(self, text: Union[str, List[str]], model: Optional[str] = None, **kwargs) -> Union[List[float], List[List[float]]]:
-        if self.client is None:
-            raise ImportError("ollama package is not installed.")
-        try:
-            model = model or self.model_name
-            input_texts = [text] if isinstance(text, str) else text
-            embeddings = []
-            start_time = time.time()
-
-            for t in input_texts:
-                try:
-                    resp = self.client.embeddings(model=model, prompt=t)
-                except Exception as err:
-                    if getattr(err, 'status_code', None) == 404 or 'not found' in str(err).lower():
-                        logger.info(f"Embedding model '{model}' not found locally. Attempting to pull from Ollama Hub...")
-                        self.client.pull(model)
-                        resp = self.client.embeddings(model=model, prompt=t)
-                    else:
-                        raise
-                embeddings.append(resp['embedding'])
-
-            total_duration = time.time() - start_time
-            prompt_tokens = sum(max(1, len(t) // 4) for t in input_texts)
-
-            costs = cost_tracker.calculate_cost(model, prompt_tokens, 0)
-            cost_tracker.record_transaction(
-                "Embedding", model, costs, total_duration,
-                input_tokens=prompt_tokens, output_tokens=0, cached_tokens=0,
-            )
-
-            return embeddings[0] if isinstance(text, str) else embeddings
-        except Exception as e:
-            logger.error(f"Ollama embedding failed: {e}")
+            return operation()
+        except LLMError:
             raise
+        except Exception as error:
+            raise self.translate_error(error) from error

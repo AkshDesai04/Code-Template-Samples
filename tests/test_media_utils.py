@@ -22,9 +22,9 @@ def test_extract_text_from_pdf_bytes_empty():
 
 @pytest.mark.media
 @pytest.mark.unit
-def test_extract_text_from_pdf_bytes_missing_pypdf2():
-    with patch("core.llm_models.utils.media_utils.PYPDF2_AVAILABLE", False):
-        with pytest.raises(ImportError, match="PyPDF2 is not installed"):
+def test_extract_text_from_pdf_bytes_missing_pypdf():
+    with patch("core.llm_models.utils.media_utils.PYPDF_AVAILABLE", False):
+        with pytest.raises(ImportError, match="pypdf is not installed"):
             extract_text_from_pdf_bytes(b"%PDF-1.4")
 
 
@@ -36,7 +36,7 @@ def test_extract_text_from_pdf_bytes_success():
     mock_reader = MagicMock()
     mock_reader.pages = [mock_page]
 
-    with patch("PyPDF2.PdfReader", return_value=mock_reader):
+    with patch("pypdf.PdfReader", return_value=mock_reader):
         res = extract_text_from_pdf_bytes(b"%PDF-1.4 header")
         assert res == "Page 1 Content"
 

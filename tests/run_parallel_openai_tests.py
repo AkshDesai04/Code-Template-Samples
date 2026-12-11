@@ -3,6 +3,7 @@ High-speed parallel orchestrator executing OpenAI test scenarios with concurrenc
 Excluded high-cost models (output cost > $40/M tokens).
 """
 
+import os
 import sys
 import time
 from typing import Tuple, Any
@@ -60,7 +61,18 @@ def _worker_run(name: str, func: Any) -> Tuple[str, bool, Any]:
         return name, False, exc
 
 
+RUN_LIVE_ENV = "RUN_LIVE_TESTS"
+
+
+def _require_live_opt_in() -> None:
+    """These suites call paid APIs; refuse to run unless explicitly opted in."""
+    if os.getenv(RUN_LIVE_ENV) != "1":
+        print(f"Refusing to run live (paid) tests. Set {RUN_LIVE_ENV}=1 to proceed.")
+        sys.exit(2)
+
+
 def main():
+    _require_live_opt_in()
     print("=================================================================")
     print(" Starting Parallel OpenAI Live Integration Test Suite (Conc = 8) ")
     print("=================================================================")

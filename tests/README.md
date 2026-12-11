@@ -1,63 +1,127 @@
-# Integration Testing Suite
+# Tests
 
-This directory contains integration test suites for LLM providers integrated into the repository architecture (`OpenAI` and `Google Gemini`).
+Two kinds of tests live here:
 
----
+- **The offline suite** (everything except `test_live_*.py`). SDK calls are mocked, no key or
+  network is needed, and it is what CI runs. A plain `pytest` runs only this.
+- **The live suites** (`test_live_*.py`). They call real, paid provider APIs (OpenAI and Google
+  Gemini) and are **skipped unless `RUN_LIVE_TESTS=1`**.
 
-## 🚀 Running Tests in Parallel (Concurrency = 8)
+## Running
 
-To execute all OpenAI integration test cases concurrently across worker threads with high throughput and immediate financial metric logging, run the following command from the workspace root:
+From the project root:
 
-### PowerShell / Windows Terminal
-```powershell
-python -m tests.run_parallel_openai_tests
-```
-
-### Bash / Linux / macOS
 ```bash
-python -m tests.run_parallel_openai_tests
+python -m pytest                          # offline suite
+python -m pytest -m providers             # one area, by marker
+python -m pytest tests/test_router.py     # one file
 ```
 
----
+```bash
+RUN_LIVE_TESTS=1 python -m pytest -m live            # all live tests
+RUN_LIVE_TESTS=1 python -m pytest -m "live and openai"
+```
 
-## 🎯 OpenAI Test Suite Architecture
+In PowerShell set the variable first: `$env:RUN_LIVE_TESTS = "1"`.
 
-### 1. Cost & Model Selection Constraints
-To prevent unnecessary API expenses, models with high output costs (**> $40 / 1M tokens**) or `pro` tier pricing are **strictly excluded**:
-- ❌ **Excluded Models**: `gpt-5.4-pro` ($180/M output), `gpt-5.2-pro` ($168/M output), `gpt-5-pro` ($120/M output), `o1-pro` ($600/M output), `o1` ($60/M output), `gpt-4-0613` ($60/M output).
-- ✅ **Included Models**: `gpt-5.4` ($15/M output), `gpt-4o` ($10/M output), `gpt-4o-mini` ($0.60/M output), `o3-mini` ($4.40/M output), `o4-mini` ($4.40/M output), `gpt-5-mini` ($2.00/M output).
+The gate is in `conftest.py`: any file whose name starts with `test_live_` gets the `live`
+marker, and unless `RUN_LIVE_TESTS` is exactly `1` it is skipped with a message saying why.
+That is what guarantees an unconfigured `pytest` can never spend money.
 
----
+`conftest.py` also does the following for every test:
 
-### 2. Test Modules Breakdown
+- Patches `core.llm_models.retry.backoff_delay` to return zero, so retry tests do not wait.
+- Clears the process-wide SDK client cache before and after, so mocks do not leak between tests.
+- Provides a `scripted_provider` fixture: a factory for `ScriptedProvider`, an `LLMProvider`
+  that replays scripted `LLMResponse` objects (or raises scripted errors) and records the
+  requests it received. Use it to test base-class behaviour without any SDK.
 
-| Test Module File | Test Suite Name | Description & Coverage |
-| :--- | :--- | :--- |
-| `tests/test_live_openai_models.py` | `Models: OpenAI Standard` | Validates `gpt-5.4`, `gpt-4o`, `gpt-4o-mini`, and `gpt-5-mini` across short (~15t) & large (~2,500t) scale inputs and Pydantic schema validation (`CapitalInfo`). |
-| | `Models: OpenAI Reasoning` | Validates reasoning budget (`low`, `medium`) and output format on reasoning models `o3-mini` and `o4-mini`. |
-| | `Models: Streaming & Judge` | Generator streaming chunks on `gpt-4o-mini` and `evaluate_response` LLM-as-a-Judge validation with `gpt-5.4`. |
-| | `Models: Router Fallback` | Multi-model fallback execution (`non-existent-model-xyz` &rarr; `gpt-4o-mini`). |
-| | `Models: Tool Calling` | Tool calling execution (`calculate_multiply` & `safe_weather_lookup`) with invocation assertions and error handling safeguards. |
-| `tests/test_live_openai_embeddings.py` | `Embeddings: Short Inputs` | Tests `text-embedding-3-small`, `text-embedding-3-large`, and `text-embedding-ada-002` across `.txt`, `.md`, `.json`, `.csv`, `.py` formats (~15t each). |
-| | `Embeddings: Large Inputs` | Tests embedding generation across 5 document formats with large inputs (~2,000t each). |
-| | `Embeddings: Batch & Options` | Tests array batch inputs and reduced dimensionality (`output_dimensionality=768`). |
-| `tests/test_live_openai_multimodal.py` | `Multimodal: Single Uploads` | Media uploads for PNG images, JPEG images, WAV audio files, and PDF documents. |
-| | `Multimodal: Dual Combos` | Dual media inputs (PNG + WAV, JPEG + PDF). |
-| | `Multimodal: Quad Combo` | Quad multi-media inputs (PNG + WAV + PDF + Text prompt). |
+## Markers
 
----
+Declared in `pytest.ini`:
 
-## 🛠️ Environment Prerequisites
+| Marker | Covers |
+|---|---|
+| `unit` | Unit tests for core functions and utilities |
+| `env` | Environment variable and secrets manager tests |
+| `io` | File operations and I/O utility tests |
+| `logging` | Logger and Lambda logger tests |
+| `s3` | S3 client and storage operation tests |
+| `db` | Database connectors and router tests |
+| `concurrency` | Parallel executor and multithreading tests |
+| `document` | Document and MarkItDown conversion tests |
+| `llm` | Model router, `Base` module, pricing and cost tracker tests |
+| `providers` | Provider implementation tests (Gemini, OpenAI, Anthropic, Ollama, vLLM, Perplexity) |
+| `media` | Video frame extraction, PDF parsing and media utility tests |
+| `api` | FastAPI layer tests (auth, limits, routing, error envelopes) |
+| `live` | Calls a paid provider API. Skipped unless `RUN_LIVE_TESTS=1` |
+| `openai` | Live OpenAI integration tests |
+| `gemini` | Live Gemini integration tests |
 
-Ensure your `.env` file or environment contains valid OpenAI API keys:
+## The offline suite
+
+| Files | Covers |
+|---|---|
+| `test_api_chat.py`, `test_api_endpoints.py`, `test_api_errors.py`, `test_api_helpers.py`, `test_api_limits.py`, `test_api_security.py`, `test_api_streaming.py` | The FastAPI service in `api/`: chat, the other endpoints, the error envelope, auth, allow-list, rate and size limits, SSRF rules, SSE streaming |
+| `test_base_module.py`, `test_base_provider.py`, `test_llm_support.py`, `test_request_resolver.py`, `test_router.py`, `test_model_names.py`, `test_model_selection.py`, `test_reasoning.py`, `test_cost_tracker.py`, `test_cost_summary.py` | `Base`, the provider contract, retries, tool loop, structured output, streaming, request resolution, routing and fallback, naming, cost tracking |
+| `test_provider_gemini*.py`, `test_provider_openai*.py`, `test_provider_anthropic*.py`, `test_provider_ollama*.py`, `test_provider_vllm*.py`, `test_provider_perplexity.py` | Each provider, with its SDK mocked |
+| `test_media_utils.py` | PDF text and video frame extraction |
+| `test_env_ops.py`, `test_aws_secrets.py`, `test_gemini_credentials.py`, `test_file_ops.py`, `test_logging.py`, `test_parallel_executor.py`, `test_s3.py`, `test_db_connectors.py`, `test_vector_utils.py`, `test_markitdown.py` | The `utils/` packages |
+
+CI (`.github/workflows/ci.yml`) runs this suite on Python 3.11 and 3.12 with placeholder
+credentials, then checks that no Python file exceeds 200 lines.
+
+## The live suites
+
+### Environment
+
+Put real keys in `.env` (or the environment):
 
 ```env
 KEY_LOCATION=LOCAL
-OPENAI_API_KEY=sk-proj-...
+OPEN_AI_KEY=sk-proj-...
+GEMINI_KEY_TYPE=GEMINI_KEY
+GEMINI_KEY=...
 ```
 
----
+The OpenAI key variable is `OPEN_AI_KEY`, the name the provider reads (`OPENAI_API_KEY` is not
+used).
 
-## 📊 Summary & Cost Reporting
+### Cost and model constraints
 
-Upon completion of test runs, `CostTracker` automatically logs itemized metric tables detailing prompt tokens, output tokens, wall clock durations, and transaction costs for each call. Total suite cost is estimated at **~$0.006 (less than 1 cent)** per complete run.
+To prevent unnecessary API expenses, models with high output costs (more than $40 per 1M
+tokens) or `pro` pricing are excluded from the OpenAI suite:
+
+- Excluded: `gpt-5.4-pro`, `gpt-5.2-pro`, `gpt-5-pro`, `o1-pro`, `o1`, `gpt-4-0613`.
+- Included: `gpt-5.4`, `gpt-4o`, `gpt-4o-mini`, `o3-mini`, `o4-mini`, `gpt-5-mini`.
+
+Every run still spends real money. Check the cost table the tracker prints at exit.
+
+### OpenAI modules
+
+| File | Suite | Coverage |
+|---|---|---|
+| `test_live_openai_models.py` | Standard models | `gpt-5.4`, `gpt-4o`, `gpt-4o-mini`, `gpt-5-mini` on short and large inputs and Pydantic schema validation |
+| | Reasoning models | Reasoning budgets (`low`, `medium`) on `o3-mini` and `o4-mini` |
+| | Streaming and judge | Streaming on `gpt-4o-mini`, `evaluate_response` with `gpt-5.4` |
+| | Router fallback | `non-existent-model-xyz` falling back to `gpt-4o-mini` |
+| | Tool calling | Python-callable tools executed by the tool loop |
+| `test_live_openai_embeddings.py` | Short, large, batch and options | `text-embedding-3-small`, `text-embedding-3-large`, `text-embedding-ada-002` across file formats, array inputs and reduced dimensions |
+| `test_live_openai_multimodal.py` | Single, dual and quad media | PNG, JPEG, WAV and PDF inputs, alone and combined with a text prompt |
+
+The Gemini files (`test_live_gemini_models.py`, `test_live_gemini_embeddings.py`,
+`test_live_gemini_multimodal.py`) follow the same structure for Gemini models, embeddings and
+media.
+
+### Parallel runners
+
+`tests/run_parallel_openai_tests.py` and `tests/run_parallel_gemini_tests.py` run the live
+test functions concurrently (8 threads) and print a pass/fail report:
+
+```bash
+python -m tests.run_parallel_openai_tests
+python -m tests.run_parallel_gemini_tests
+```
+
+**These do not honour `RUN_LIVE_TESTS`.** They call the test functions directly, outside pytest,
+so running them always spends money.

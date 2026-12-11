@@ -1,21 +1,28 @@
+"""
+The single entry point for calling a model.
+
+``ModelRouter`` reads the provider off the "provider/model" name, builds that
+provider lazily, and walks the module's fallback chain when a model fails.
+Application code should call models through here rather than instantiating a
+provider directly.
+"""
+
 import time
-from typing import Any, Optional, List, Union
+from typing import Any, Callable, Iterator, List, Optional, TypeVar, Union
 
 from utils.logging import get_logger
-from core.modules.base import Base as BaseModule
-from core.llm_models.base_provider import LLMProvider, JudgeResult
+from core.llm_models.base_provider import JudgeResult, LLMProvider
 from core.llm_models.cost_tracker import cost_tracker
-from core.llm_models.model_names import PROVIDER_ALIASES, split_model_name
+from core.llm_models.errors import AllModelsFailedError
+from core.llm_models.model_names import infer_provider, split_model_name
+from core.llm_models.registry import get_provider_class
+from core.llm_models.schemas import LLMResponse, StreamEvent
+from core.modules.base import Base as BaseModule
 
 logger = get_logger("ModelRouter")
 
-PROVIDER_GOOGLE = "google"
-PROVIDER_OPENAI = "openai"
-PROVIDER_ANTHROPIC = "anthropic"
-PROVIDER_PERPLEXITY = "perplexity"
-PROVIDER_OLLAMA = "ollama"
-PROVIDER_VLLM = "vllm"
 DEFAULT_FALLBACK_INDEX = 0
+T = TypeVar("T")
 
 
 class ModelRouter:
@@ -23,157 +30,158 @@ class ModelRouter:
         self._default_module = module
         self._default_fallback_index = fallback_index
         if module is not None:
-            _ = self.extract_model_chain(module, fallback_index)
+            self.extract_model_chain(module, fallback_index)
+
+    # ------------------------------------------------------------------
+    # Model names and providers
+    # ------------------------------------------------------------------
 
     @staticmethod
     def extract_model_chain(module: BaseModule, fallback_index: int = DEFAULT_FALLBACK_INDEX) -> List[str]:
-        model = getattr(module, 'model', None)
-        models = getattr(module, 'models', None)
-
-        chain = list(models) if models is not None else []
+        """Returns the primary model followed by its ordered fallbacks."""
+        chain = list(getattr(module, "models", None) or [])
+        model = getattr(module, "model", None)
         if model:
             chain.insert(0, model)
 
         if not chain:
             raise ValueError("Module must specify at least 'model' or 'models'.")
-
-        if fallback_index < 0 or fallback_index >= len(chain):
+        if not 0 <= fallback_index < len(chain):
             raise ValueError(f"Fallback index {fallback_index} is out of range for chain of length {len(chain)}.")
-
         return chain[fallback_index:]
 
     @property
     def _model_chain(self) -> List[str]:
-        if self._default_module is None:
-            raise ValueError("No default module specified for this router instance.")
-        return self.extract_model_chain(self._default_module, self._default_fallback_index)
+        return self.extract_model_chain(self._resolve_module(None), self._default_fallback_index)
 
     @staticmethod
     def strip_routing_prefix(model_name: str) -> str:
         return split_model_name(model_name)[1]
-
-    def _build_provider(self, model_name: str, module: BaseModule) -> LLMProvider:
-        provider = self.get_provider_by_model_name(model_name)
-        stripped_model_name = self.strip_routing_prefix(model_name)
-        module_for_init = module.model_copy(update={'model': stripped_model_name})
-
-        logger.info(f"Routing to provider: '{provider}' for model '{stripped_model_name}'")
-
-        try:
-            if provider == PROVIDER_GOOGLE:
-                from core.llm_models.providers.gemini import GeminiProvider
-                return GeminiProvider(None, LLMProvider.prepare_module(module_for_init))
-            if provider == PROVIDER_OPENAI:
-                from core.llm_models.providers.openai import OpenAIProvider
-                return OpenAIProvider(None, LLMProvider.prepare_module(module_for_init))
-            if provider == PROVIDER_ANTHROPIC:
-                from core.llm_models.providers.anthropic import AnthropicProvider
-                return AnthropicProvider(None, LLMProvider.prepare_module(module_for_init))
-            if provider == PROVIDER_PERPLEXITY:
-                from core.llm_models.providers.perplexity import PerplexityProvider
-                return PerplexityProvider(None, LLMProvider.prepare_module(module_for_init))
-            if provider == PROVIDER_OLLAMA:
-                from core.llm_models.providers.ollama import OllamaProvider
-                return OllamaProvider(None, LLMProvider.prepare_module(module_for_init))
-            if provider == PROVIDER_VLLM:
-                from core.llm_models.providers.vllm import VLLMProvider
-                return VLLMProvider(None, LLMProvider.prepare_module(module_for_init))
-
-            raise ValueError(f"Unsupported provider: '{provider}' for model '{model_name}'.")
-        except Exception as e:
-            logger.error(f"Failed to build provider '{provider}' for model '{model_name}': {e}")
-            raise
 
     @staticmethod
     def get_provider_by_model_name(model_name: str) -> str:
         provider, _ = split_model_name(model_name)
         if provider:
             return provider
-        return ModelRouter._infer_provider_from_bare_name(model_name)
 
-    @staticmethod
-    def _infer_provider_from_bare_name(model_name: str) -> str:
-        name = model_name.lower()
-        if name.startswith(("gpt", "o1", "o3", "o4")):
-            provider = PROVIDER_OPENAI
-        elif name.startswith("gemini"):
-            provider = PROVIDER_GOOGLE
-        elif name.startswith(("claude", "anthropic")):
-            provider = PROVIDER_ANTHROPIC
-        elif name.startswith(("sonar", "perplexity")):
-            provider = PROVIDER_PERPLEXITY
-        elif name.startswith(("mistral", "phi", "qwen", "deepseek", "codestral", "command")):
-            provider = PROVIDER_OLLAMA
-        elif name.startswith("llama"):
-            provider = PROVIDER_PERPLEXITY
-        else:
-            raise ValueError(f"Could not determine provider for model '{model_name}'. Prefix with provider e.g. 'gemini/{model_name}'.")
-
+        provider = infer_provider(model_name)
+        if provider is None:
+            raise ValueError(
+                f"Could not determine provider for model '{model_name}'. "
+                f"Prefix with provider e.g. 'gemini/{model_name}'."
+            )
         logger.warning(f"Model '{model_name}' has no provider prefix; inferred '{provider}'.")
         return provider
 
-    def model_response(self, module: Optional[BaseModule] = None, uploaded_file: Optional[Any] = None, **kwargs) -> Any:
-        target_module = module if module is not None else self._default_module
-        if target_module is None:
+    def _build_provider(self, model_name: str, module: BaseModule) -> LLMProvider:
+        provider_key = self.get_provider_by_model_name(model_name)
+        bare_model = self.strip_routing_prefix(model_name)
+        scoped_module = LLMProvider.prepare_module(module.model_copy(update={"model": bare_model}))
+        logger.info(f"Routing to provider '{provider_key}' for model '{bare_model}'.")
+        return get_provider_class(provider_key)(None, scoped_module)
+
+    def _resolve_module(self, module: Optional[BaseModule]) -> BaseModule:
+        target = module if module is not None else self._default_module
+        if target is None:
             raise ValueError("A prompt module must be provided.")
+        return target
 
-        fallback_idx = kwargs.pop('fallback_index', self._default_fallback_index)
-        model_chain = self.extract_model_chain(target_module, fallback_idx)
+    def _primary_provider(self, module: Optional[BaseModule] = None) -> LLMProvider:
+        target = self._resolve_module(module)
+        return self._build_provider(self.extract_model_chain(target, self._default_fallback_index)[0], target)
 
-        if 'model' in kwargs:
-            model_name = kwargs['model']
-            stripped_name = self.strip_routing_prefix(model_name)
-            provider = self._build_provider(model_name, target_module)
-            call_kwargs = {**kwargs, 'model': stripped_name}
-            return provider.model_response(target_module, uploaded_file, **call_kwargs)
+    # ------------------------------------------------------------------
+    # Generation, with fallback
+    # ------------------------------------------------------------------
 
-        last_exception = None
-        module_name = type(target_module).__name__
+    def _run(self, module: Optional[BaseModule], call: Callable[[LLMProvider, dict], T], kwargs: dict) -> T:
+        """
+        Runs ``call`` against each model in the chain until one succeeds. An
+        explicit ``model=`` kwarg targets that model alone. A single-model chain
+        raises the provider's own error; a longer one raises AllModelsFailedError.
+        """
+        target = self._resolve_module(module)
+        fallback_index = kwargs.pop("fallback_index", self._default_fallback_index)
+        explicit_model = kwargs.pop("model", None)
+        chain = [explicit_model] if explicit_model else self.extract_model_chain(target, fallback_index)
+        module_name = type(target).__name__
+        last_error: Optional[Exception] = None
 
-        for model_name in model_chain:
-            start_time = time.time()
+        for model_name in chain:
+            bare_model = self.strip_routing_prefix(model_name)
+            started = time.monotonic()
             try:
-                provider = self._build_provider(model_name, target_module)
-                call_kwargs = {**kwargs, 'model': self.strip_routing_prefix(model_name)}
-                return provider.model_response(target_module, uploaded_file, **call_kwargs)
-            except Exception as e:
-                duration = time.time() - start_time
-                last_exception = e
-                cost_tracker.record_failed_attempt(module_name, self.strip_routing_prefix(model_name), duration, error=e)
-                logger.warning(f"Model '{model_name}' failed after {duration:.2f}s; trying next fallback. Error: {e}")
-                continue
+                provider = self._build_provider(model_name, target)
+                return call(provider, {**kwargs, "model": bare_model})
+            except Exception as error:
+                # With nothing to fall back to, the caller gets the real error.
+                if len(chain) == 1:
+                    raise
+                last_error = error
+                duration = time.monotonic() - started
+                cost_tracker.record_failed_attempt(module_name, bare_model, duration, error=error)
+                logger.warning(f"Model '{model_name}' failed after {duration:.2f}s; trying next fallback.")
 
-        raise RuntimeError(f"Failed to get response after trying all models in chain {model_chain}. Last error: {last_exception}") from last_exception
+        raise AllModelsFailedError(
+            f"Failed to get response after trying all models in chain {chain}. Last error: {last_error}"
+        ) from last_error
 
-    def _get_primary_provider(self, module: Optional[BaseModule] = None) -> LLMProvider:
-        target_module = module if module is not None else self._default_module
-        if target_module is None:
-            raise ValueError("A prompt module must be provided.")
-        chain = self.extract_model_chain(target_module, self._default_fallback_index)
-        return self._build_provider(chain[0], target_module)
+    def generate(self, module: Optional[BaseModule] = None, uploaded_file: Any = None, **kwargs: Any) -> LLMResponse:
+        """Returns the full normalised response (text, tool calls, usage, ...)."""
+        target = self._resolve_module(module)
+        return self._run(target, lambda provider, kw: provider.generate(target, uploaded_file, **kw), kwargs)
+
+    def stream(self, module: Optional[BaseModule] = None, uploaded_file: Any = None, **kwargs: Any) -> Iterator[StreamEvent]:
+        """Streams normalised events. Fallback applies until the first event arrives."""
+        target = self._resolve_module(module)
+        return self._run(target, lambda provider, kw: provider.stream(target, uploaded_file, **kw), kwargs)
+
+    def model_response(self, module: Optional[BaseModule] = None, uploaded_file: Optional[Any] = None, **kwargs: Any) -> Any:
+        """Returns text, a parsed object, or a stream. See LLMProvider.model_response."""
+        target = self._resolve_module(module)
+        return self._run(target, lambda provider, kw: provider.model_response(target, uploaded_file, **kw), kwargs)
+
+    # ------------------------------------------------------------------
+    # Everything else goes to the primary model's provider
+    # ------------------------------------------------------------------
+
+    provider_for = _primary_provider  # public name, for capability-specific calls
 
     def upload_media(self, file_bytes: bytes, mime_type: str, module: Optional[BaseModule] = None) -> Any:
-        return self._get_primary_provider(module).upload_media(file_bytes, mime_type)
+        return self._primary_provider(module).upload_media(file_bytes, mime_type)
 
-    def embed_content(self, input_content: Union[str, List[str]], module: Optional[BaseModule] = None, **kwargs) -> Union[List[float], List[List[float]]]:
-        return self._get_primary_provider(module).embed_content(input_content, **kwargs)
+    def embed_content(self, input_content: Union[str, List[str]], module: Optional[BaseModule] = None, **kwargs: Any) -> Union[List[float], List[List[float]]]:
+        if kwargs.get("model"):
+            kwargs["model"] = self.strip_routing_prefix(kwargs["model"])
+        return self._primary_provider(module).embed_content(input_content, **kwargs)
+
+    def count_tokens(self, module: Optional[BaseModule] = None, uploaded_file: Any = None, **kwargs: Any) -> int:
+        return self._primary_provider(module).count_tokens(self._resolve_module(module), uploaded_file, **kwargs)
 
     def evaluate_response(self, input_prompt: str, generated_output: str, rubric: Optional[str] = None, module: Optional[BaseModule] = None) -> JudgeResult:
-        return self._get_primary_provider(module).evaluate_response(input_prompt, generated_output, rubric)
+        return self._primary_provider(module).evaluate_response(input_prompt, generated_output, rubric)
 
 
 # Singleton instance
 router = ModelRouter()
 
 
-def router_response(module: BaseModule, uploaded_file: Optional[Any] = None, **kwargs) -> Any:
+def router_response(module: BaseModule, uploaded_file: Optional[Any] = None, **kwargs: Any) -> Any:
     """Execute a prompt module using the singleton router."""
     return router.model_response(module, uploaded_file=uploaded_file, **kwargs)
 
 
-def model_response(module: BaseModule, uploaded_file: Optional[Any] = None, **kwargs) -> Any:
-    """Alias for router_response."""
-    return router.model_response(module, uploaded_file=uploaded_file, **kwargs)
+model_response = router_response
+
+
+def generate(module: BaseModule, uploaded_file: Optional[Any] = None, **kwargs: Any) -> LLMResponse:
+    """Execute a prompt module and return the full normalised response."""
+    return router.generate(module, uploaded_file=uploaded_file, **kwargs)
+
+
+def stream(module: BaseModule, uploaded_file: Optional[Any] = None, **kwargs: Any) -> Iterator[StreamEvent]:
+    """Execute a prompt module as a stream of normalised events."""
+    return router.stream(module, uploaded_file=uploaded_file, **kwargs)
 
 
 def upload_media(module: BaseModule, file_bytes: bytes, mime_type: str) -> Any:
@@ -181,7 +189,7 @@ def upload_media(module: BaseModule, file_bytes: bytes, mime_type: str) -> Any:
     return router.upload_media(file_bytes, mime_type, module=module)
 
 
-def embed_content(module: BaseModule, input_content: Union[str, List[str]], **kwargs) -> Union[List[float], List[List[float]]]:
+def embed_content(module: BaseModule, input_content: Union[str, List[str]], **kwargs: Any) -> Union[List[float], List[List[float]]]:
     """Embed content using the provider defined by the module."""
     return router.embed_content(input_content, module=module, **kwargs)
 
@@ -189,4 +197,3 @@ def embed_content(module: BaseModule, input_content: Union[str, List[str]], **kw
 def evaluate_response(module: BaseModule, input_prompt: str, generated_output: str, rubric: Optional[str] = None) -> JudgeResult:
     """Evaluate response using the provider defined by the module."""
     return router.evaluate_response(input_prompt, generated_output, rubric=rubric, module=module)
-

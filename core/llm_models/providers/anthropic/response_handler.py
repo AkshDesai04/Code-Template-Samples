@@ -1,194 +1,146 @@
 """
-Anthropic response generation, tool execution, and extended thinking handlers.
+Normalises an Anthropic ``Message`` into an LLMResponse.
+
+The answer is spread over typed content blocks: ``text`` (possibly with
+citations), ``thinking``, ``tool_use``, and server-tool blocks such as
+``server_tool_use`` and ``*_tool_result``. All of them are also kept verbatim,
+as plain dicts, in ``message.provider_content`` so a later turn can replay them
+unchanged.
 """
 
-import inspect
-import time
-from typing import Any, Optional, List
-from pydantic import BaseModel
+from typing import Any, Iterable, Optional
 
-from utils.logging import get_logger
-from core.llm_models.cost_tracker import cost_tracker
-from core.llm_models.reasoning import build_result, join_reasoning, resolve_return_reasoning
-from core.llm_models.providers.anthropic.media_handler import to_content_blocks
+from core.llm_models.providers.anthropic.media_handler import PROVIDER_NAME
+from core.llm_models.schemas.content import Message, TextPart, ToolCall
+from core.llm_models.schemas.results import Citation, FinishReason, LLMResponse, Usage
 
-logger = get_logger("AnthropicResponseHandler")
-
-DEFAULT_MAX_TOKENS: int = 4096
-DEFAULT_MAX_RETRIES: int = 3
-DEFAULT_RETRY_SLEEP_SECONDS: float = 2.0
-DEFAULT_THINKING_TEMPERATURE: float = 1.0
-THINKING_OUTPUT_HEADROOM: int = 1024
-STRUCTURED_TOOL_NAME: str = "emit_structured_response"
-
-EFFORT_TOKEN_BUDGETS: dict = {
-    "minimal": 1024,
-    "low": 2048,
-    "medium": 4096,
-    "high": 8192,
-    "xhigh": 16384,
+FINISH_REASONS: dict[str, FinishReason] = {
+    "end_turn": "stop",
+    "stop_sequence": "stop",
+    "max_tokens": "length",
+    "tool_use": "tool_calls",
+    "pause_turn": "pause",
+    "refusal": "refusal",
 }
+# Text interrupted by tool blocks resumes as a new paragraph; adjacent text
+# blocks (a sentence split around a citation) join seamlessly.
+TEXT_BREAK: str = "\n\n"
+TOOL_RESULT_SUFFIX: str = "_tool_result"
+CLIENT_TOOL_RESULT: str = "tool_result"
 
 
-def build_structured_tool(structure: Any) -> Optional[dict]:
-    if not (inspect.isclass(structure) and issubclass(structure, BaseModel)):
-        return None
-    return {
-        "name": STRUCTURED_TOOL_NAME,
-        "description": (structure.__doc__ or "Return the response using this schema.").strip(),
-        "input_schema": structure.model_json_schema(),
-    }
+def field(item: Any, name: str, default: Any = None) -> Any:
+    """Reads a field from an SDK object or a plain dict alike."""
+    if isinstance(item, dict):
+        return item.get(name, default)
+    return getattr(item, name, default)
 
 
-def extract_usage(usage: Any) -> tuple:
-    if not usage:
-        return 0, 0, 0
-    def get_val(attr): return getattr(usage, attr, 0) or 0
-    return get_val('input_tokens'), get_val('output_tokens'), get_val('cache_read_input_tokens')
+def block_to_dict(block: Any) -> dict:
+    """A JSON-serialisable copy of a content block, as the API sent it."""
+    if isinstance(block, dict):
+        return dict(block)
+    return block.to_dict()
 
 
-def generate_anthropic_response(provider: Any, module: Any, uploaded_file: Optional[Any] = None, **kwargs) -> Any:
-    prompt = getattr(module, 'prompt', "")
-    structure = kwargs.get('schema') or kwargs.get('structure') or getattr(module, 'structure', None)
-    model = kwargs.get('model', provider.model_name)
+def finish_reason(stop_reason: Optional[str]) -> FinishReason:
+    return FINISH_REASONS.get(stop_reason or "end_turn", "other")
 
-    temperature = kwargs.get('temperature', getattr(module, 'temperature', provider.temperature))
-    top_p = kwargs.get('top_p', getattr(module, 'top_p', provider.top_p))
-    top_k = kwargs.get('top_k', getattr(module, 'top_k', provider.top_k))
-    system_prompt = kwargs.get('system_prompt', getattr(module, 'system_prompt', provider.system_prompt))
-    max_tokens = kwargs.get('max_tokens', getattr(module, 'max_tokens', provider.max_tokens)) or DEFAULT_MAX_TOKENS
-    stream = kwargs.get('stream', getattr(module, 'stream', provider.stream))
-    tools = kwargs.get('tools') or kwargs.get('function') or getattr(module, 'tools', provider.tools)
-    return_reasoning = resolve_return_reasoning(module, kwargs, provider.return_reasoning)
-    reasoning_budget = kwargs.get('reasoning_budget') or kwargs.get('reasoning_effort') or getattr(module, 'reasoning_budget', None)
 
-    stop_sequences = kwargs.get('stop_sequences') or kwargs.get('stop') or getattr(module, 'stop_sequences', provider.stop_sequences)
-    if isinstance(stop_sequences, str):
-        stop_sequences = [stop_sequences]
+def usage_from(usage: Any) -> Usage:
+    """Anthropic already reports uncached input apart from cache reads and writes."""
+    if usage is None:
+        return Usage()
+    return Usage(
+        input_tokens=field(usage, "input_tokens") or 0,
+        output_tokens=field(usage, "output_tokens") or 0,
+        cached_tokens=field(usage, "cache_read_input_tokens") or 0,
+        cache_write_tokens=field(usage, "cache_creation_input_tokens") or 0,
+    )
 
-    files = []
-    if uploaded_file:
-        if isinstance(uploaded_file, list):
-            if any(isinstance(i, list) for i in uploaded_file):
-                files = [item for sublist in uploaded_file for item in sublist]
-            else:
-                files = uploaded_file
-        else:
-            files = [uploaded_file]
 
-    content_blocks = to_content_blocks(prompt, files)
-    call_kwargs = {
-        "model": model, "messages": [{"role": "user", "content": content_blocks}],
-        "max_tokens": max_tokens, "temperature": temperature, "top_p": top_p,
-    }
+def _text_citation(citation: Any) -> Citation:
+    # Document citations locate text by character; search results name a
+    # source; web search results carry a URL.
+    return Citation(
+        url=field(citation, "url") or field(citation, "source"),
+        title=field(citation, "title") or field(citation, "document_title"),
+        cited_text=field(citation, "cited_text"),
+        start_index=field(citation, "start_char_index"),
+        end_index=field(citation, "end_char_index"),
+    )
 
-    if top_k is not None: call_kwargs["top_k"] = top_k
-    if system_prompt: call_kwargs["system"] = system_prompt
-    if stop_sequences: call_kwargs["stop_sequences"] = stop_sequences
 
-    structured_tool = build_structured_tool(structure)
-    if structured_tool:
-        call_kwargs["tools"] = [structured_tool]
-        call_kwargs["tool_choice"] = {"type": "tool", "name": STRUCTURED_TOOL_NAME}
-    elif tools:
-        call_kwargs["tools"] = tools
+def _result_citations(block: Any) -> list[Citation]:
+    """Sources a server tool (web search, web fetch, ...) retrieved."""
+    content = field(block, "content")
+    items = content if isinstance(content, list) else [content]
+    return [
+        Citation(url=field(item, "url"), title=field(item, "title"))
+        for item in items
+        if item is not None and field(item, "url")
+    ]
 
-    if reasoning_budget:
-        if isinstance(reasoning_budget, str):
-            budget_tokens = EFFORT_TOKEN_BUDGETS.get(reasoning_budget.lower(), DEFAULT_MAX_TOKENS)
-        else:
-            budget_tokens = reasoning_budget
 
-        call_kwargs["thinking"] = {"type": "enabled", "budget_tokens": budget_tokens}
-        call_kwargs["temperature"] = DEFAULT_THINKING_TEMPERATURE
-        call_kwargs.pop("top_p", None)
-        call_kwargs.pop("top_k", None)
-        call_kwargs["max_tokens"] = max(max_tokens, budget_tokens + THINKING_OUTPUT_HEADROOM)
+def block_citations(block: Any) -> list[Citation]:
+    block_type = field(block, "type", "")
+    if block_type == "text":
+        return [_text_citation(citation) for citation in field(block, "citations") or []]
+    if block_type.endswith(TOOL_RESULT_SUFFIX) and block_type != CLIENT_TOOL_RESULT:
+        return _result_citations(block)
+    return []
 
-    last_exception = None
-    max_retries = kwargs.get('max_retries', DEFAULT_MAX_RETRIES)
-    logger.info(f"Attempting generation with model: {model}")
 
-    for attempt in range(max_retries):
-        try:
-            logger.info(f"Attempt {attempt + 1}/{max_retries} for model {model}")
-            start_time = time.time()
+def tool_call_from(block: Any) -> ToolCall:
+    return ToolCall(id=field(block, "id"), name=field(block, "name"), arguments=field(block, "input") or {})
 
-            if stream:
-                response_stream = provider.client.messages.create(**call_kwargs, stream=True)
 
-                def stream_wrapper():
-                    input_tokens, output_tokens, cached_tokens = 0, 0, 0
-                    try:
-                        for event in response_stream:
-                            event_type = getattr(event, 'type', '')
-                            if event_type == 'message_start':
-                                input_tokens, _, cached_tokens = extract_usage(getattr(getattr(event, 'message', None), 'usage', None))
-                            elif event_type == 'message_delta':
-                                _, delta_output, _ = extract_usage(getattr(event, 'usage', None))
-                                output_tokens = delta_output or output_tokens
-                            if not return_reasoning:
-                                yield event
-                                continue
-                            delta = getattr(event, 'delta', None)
-                            delta_type = getattr(delta, 'type', '')
-                            if delta_type == 'thinking_delta':
-                                yield ["", getattr(delta, 'thinking', '') or ""]
-                            elif delta_type == 'text_delta':
-                                yield [getattr(delta, 'text', '') or "", ""]
-                    finally:
-                        total_duration = time.time() - start_time
-                        costs = cost_tracker.calculate_cost(model, input_tokens, output_tokens, cached_tokens)
-                        cost_tracker.record_transaction(
-                            type(module).__name__, model, costs, total_duration,
-                            input_tokens=input_tokens, output_tokens=output_tokens, cached_tokens=cached_tokens
-                        )
-                        logger.info(f"Anthropic Stream Transaction Recorded: ${costs['total_cost']:.6f} total cost")
-                return stream_wrapper()
+def tool_calls_in(blocks: Iterable[Any]) -> list[ToolCall]:
+    """Client tool calls only: server tools run on Anthropic's side."""
+    return [tool_call_from(block) for block in blocks if field(block, "type") == "tool_use"]
 
-            response = provider.client.messages.create(**call_kwargs)
-            total_duration = time.time() - start_time
 
-            text_parts, thinking_parts = [], []
-            tool_payload = None
+def citations_in(blocks: Iterable[Any]) -> list[Citation]:
+    return [citation for block in blocks for citation in block_citations(block)]
 
-            for block in getattr(response, 'content', []) or []:
-                block_type = getattr(block, 'type', '')
-                if block_type == 'text':
-                    text_parts.append(getattr(block, 'text', ''))
-                elif block_type == 'thinking':
-                    thinking_parts.append(getattr(block, 'thinking', ''))
-                elif block_type == 'redacted_thinking':
-                    thinking_parts.append("[redacted thinking block]")
-                elif block_type == 'tool_use' and getattr(block, 'name', '') == STRUCTURED_TOOL_NAME:
-                    tool_payload = getattr(block, 'input', None)
 
-            reasoning = join_reasoning(thinking_parts)
-            output_content = "\n".join(part for part in text_parts if part).strip()
+def join_text(blocks: Iterable[Any]) -> str:
+    pieces: list[str] = []
+    previous_was_text = True
+    for block in blocks:
+        is_text = field(block, "type") == "text"
+        if is_text:
+            if pieces and not previous_was_text:
+                pieces.append(TEXT_BREAK)
+            pieces.append(field(block, "text") or "")
+        previous_was_text = is_text
+    return "".join(pieces)
 
-            if not output_content and tool_payload is None:
-                raise ValueError("Received an empty response from Anthropic.")
 
-            input_tokens, output_tokens, cached_tokens = extract_usage(getattr(response, 'usage', None))
-            if input_tokens or output_tokens:
-                costs = cost_tracker.calculate_cost(model, input_tokens, output_tokens, cached_tokens)
-                cost_tracker.record_transaction(
-                    type(module).__name__, model, costs, total_duration,
-                    input_tokens=input_tokens, output_tokens=output_tokens, cached_tokens=cached_tokens
-                )
-                logger.info(f"Anthropic Transaction Recorded: ${costs['total_cost']:.6f} total cost")
+def parse_message(message: Any) -> LLMResponse:
+    blocks = list(field(message, "content") or [])
+    text = join_text(blocks)
+    reasoning = "\n".join(
+        field(block, "thinking") for block in blocks if field(block, "type") == "thinking" and field(block, "thinking")
+    )
+    tool_calls = tool_calls_in(blocks)
+    content: list[Any] = [TextPart(text=text)] if text else []
 
-            if tool_payload is not None:
-                if hasattr(structure, 'model_validate'):
-                    return build_result(structure.model_validate(tool_payload), reasoning, return_reasoning)
-                return build_result(tool_payload, reasoning, return_reasoning)
-
-            return build_result(output_content, reasoning, return_reasoning)
-
-        except Exception as e:
-            last_exception = e
-            logger.warning(f"Anthropic response failed on attempt {attempt + 1} for model {model}: {e}")
-            time.sleep(DEFAULT_RETRY_SLEEP_SECONDS)
-            continue
-
-    raise RuntimeError(f"Failed to get response from Anthropic model {model} after {max_retries} attempts.") from last_exception
+    return LLMResponse(
+        text=text,
+        reasoning=reasoning.strip() or None,
+        tool_calls=tool_calls,
+        citations=citations_in(blocks),
+        usage=usage_from(field(message, "usage")),
+        finish_reason=finish_reason(field(message, "stop_reason")),
+        model=field(message, "model") or "",
+        provider=PROVIDER_NAME,
+        response_id=field(message, "id"),
+        message=Message(
+            role="assistant",
+            content=content + tool_calls,
+            provider=PROVIDER_NAME,
+            provider_content=[block_to_dict(block) for block in blocks],
+        ),
+        raw=message,
+    )

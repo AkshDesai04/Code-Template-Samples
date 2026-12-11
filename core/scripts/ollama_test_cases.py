@@ -65,7 +65,8 @@ def test_streaming_output() -> List[str]:
     stream_gen = router_response(module)
     chunks = []
     for chunk in stream_gen:
-        text = chunk['message']['content'] if isinstance(chunk, dict) else str(chunk)
+        # Without return_reasoning the stream yields the SDK's own ChatResponse chunks.
+        text = chunk['message']['content'] or ""
         chunks.append(text)
     logger.info(f"Streamed {len(chunks)} chunks.")
     return chunks

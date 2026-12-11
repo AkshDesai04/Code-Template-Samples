@@ -1,6 +1,7 @@
 import os
 import atexit
 import threading
+from collections import deque
 from typing import Optional, Dict
 
 from utils.logging import get_logger
@@ -13,6 +14,10 @@ logger = get_logger("CostTracker")
 HIGH_CONTEXT_TIER_THRESHOLD = 200_000
 TOKENS_PER_MILLION = 1_000_000
 PRICING_CSV_RELATIVE_PATH = os.path.join("assets", "model_pricing.csv")
+# A long-running server would otherwise grow this list without bound. Totals
+# are kept separately, so trimming old rows never changes the reported cost.
+DEFAULT_HISTORY_LIMIT = 10_000
+HISTORY_LIMIT_ENV = "COST_HISTORY_LIMIT"
 
 
 class CostTracker:
@@ -30,7 +35,7 @@ class CostTracker:
 
     def _initialize(self):
         self._lock = threading.Lock()
-        self._call_history = []
+        self._call_history = deque(maxlen=int(os.getenv(HISTORY_LIMIT_ENV) or DEFAULT_HISTORY_LIMIT))
         self._total_input_cost = 0.0
         self._total_output_cost = 0.0
         self._total_cached_cost = 0.0
@@ -157,7 +162,7 @@ class CostTracker:
             return
         self._summary_printed = True
         print_summary_table(
-            self._call_history, self._total_input_cost, self._total_output_cost,
+            list(self._call_history), self._total_input_cost, self._total_output_cost,
             self._total_cached_cost, self._total_overall_cost, self._total_input_tokens,
             self._total_output_tokens, self._total_cached_tokens
         )

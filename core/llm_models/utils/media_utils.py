@@ -11,12 +11,14 @@ except ImportError:
     CV2_AVAILABLE = False
     cv2 = None
 
+# pypdf is the maintained successor of PyPDF2, whose final release can loop
+# forever on a malformed file (CVE-2023-36464).
 try:
-    import PyPDF2
-    PYPDF2_AVAILABLE = True
+    import pypdf
+    PYPDF_AVAILABLE = True
 except ImportError:
-    PYPDF2_AVAILABLE = False
-    PyPDF2 = None
+    PYPDF_AVAILABLE = False
+    pypdf = None
 
 from utils.logging import get_logger
 
@@ -27,24 +29,32 @@ DEFAULT_FRAMES_PER_SECOND: int = 1
 DEFAULT_VIDEO_FPS_FALLBACK: int = 30
 VIDEO_TEMP_SUFFIX: str = ".mp4"
 JPEG_ENCODING_EXTENSION: str = ".jpeg"
+# Bounds on work done for one (possibly hostile) file.
+MAX_VIDEO_FRAMES: int = 64
+MAX_PDF_PAGES: int = 500
+MAX_PDF_TEXT_CHARS: int = 2_000_000
 
 
 def extract_text_from_pdf_bytes(pdf_bytes: bytes) -> str:
-    """Helper to extract text from PDF bytes using PyPDF2."""
+    """Extracts text from PDF bytes, bounded by MAX_PDF_PAGES and MAX_PDF_TEXT_CHARS."""
     if not pdf_bytes:
         raise ValueError("Provided PDF bytes array is empty.")
-    if not PYPDF2_AVAILABLE:
-        raise ImportError("PyPDF2 is not installed. Please install 'PyPDF2' to process PDF files.")
+    if not PYPDF_AVAILABLE:
+        raise ImportError("pypdf is not installed. Please install 'pypdf' to process PDF files.")
     try:
-        reader = PyPDF2.PdfReader(BytesIO(pdf_bytes))
-        text = ""
-        for page in reader.pages:
+        reader = pypdf.PdfReader(BytesIO(pdf_bytes))
+        chunks, total_chars = [], 0
+        for index, page in enumerate(reader.pages):
+            if index >= MAX_PDF_PAGES or total_chars >= MAX_PDF_TEXT_CHARS:
+                logger.warning("PDF text extraction truncated at the configured page/size limit.")
+                break
             extracted = page.extract_text()
             if extracted:
-                text += extracted + "\n"
-        return text.strip()
+                chunks.append(extracted)
+                total_chars += len(extracted)
+        return "\n".join(chunks).strip()[:MAX_PDF_TEXT_CHARS]
     except Exception as e:
-        logger.error(f"PDF extraction failed: {e}")
+        logger.error(f"PDF extraction failed: {type(e).__name__}")
         raise RuntimeError(f"Failed to extract text from PDF document: {e}") from e
 
 
@@ -71,7 +81,9 @@ def process_video_frames(video_bytes: bytes, frames_per_second: int = DEFAULT_FR
         total_frames = int(video.get(cv2.CAP_PROP_FRAME_COUNT))
         fps = video.get(cv2.CAP_PROP_FPS)
         fps = fps if fps > 0 else DEFAULT_VIDEO_FPS_FALLBACK
-        frame_interval = max(1, int(fps / frames_per_second))
+        # total_frames comes from the file header, so it cannot be trusted to
+        # be small: widen the interval until at most MAX_VIDEO_FRAMES are read.
+        frame_interval = max(1, int(fps / frames_per_second), -(-total_frames // MAX_VIDEO_FRAMES))
 
         for frame_num in range(0, total_frames, frame_interval):
             video.set(cv2.CAP_PROP_POS_FRAMES, frame_num)

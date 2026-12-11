@@ -1,38 +1,52 @@
 # `core/llm_models/utils/`
 
-Offline media decoding for providers that have no file-upload API.
+Local media handling for providers: decoding PDFs and videos without any network call, and
+adapting a media part to what a provider can accept.
 
-Only Gemini (in API-key mode) can upload a file and let the service parse it. Every
-other provider needs the bytes turned into something that fits in a chat message —
-extracted text, or a base64 image. That conversion happens here, entirely locally, with
-no network calls.
+Most chat APIs cannot read every kind of file. A PDF may need to become text, a video a set of
+still frames. That conversion happens here, locally.
 
 ## Contents
 
-- **`media_utils.py`** — three pure functions, described below.
-- **`__init__.py`** — one-line placeholder, no re-exports.
+- **`media_utils.py`**: three pure decoding functions, described below.
+- **`media_adapt.py`**: the adaptation layer providers call, built on `media_utils.py`.
+- **`__init__.py`**: one-line placeholder, no re-exports.
 
-Logger name: `MediaUtils`.
+Logger name for `media_utils.py`: `MediaUtils`.
 
-## Output shape
+## `media_adapt.py`
 
-Two of the three functions return the **OpenAI content-block shape**:
+A provider declares the media kinds its API accepts natively (a set drawn from `image`,
+`audio`, `video`, `document`). `adapt_parts(parts, supported, provider)` then goes over a
+message's content parts:
+
+- A part of a supported kind is returned unchanged.
+- A `document` with inline data whose type is `application/pdf` or text-like (`text/*`, JSON,
+  XML, YAML, CSV, SQL, JavaScript) becomes a `TextPart` containing the extracted text.
+- A `video` with inline data becomes sampled image frames, when `image` is supported.
+- Anything else (a remote document URL, an office file, audio the provider cannot take)
+  raises `UnsupportedFeatureError` before any request is sent.
+
+Other helpers: `adapt_part()` for a single part and `is_text_like(mime_type)`.
+
+Examples of the supported sets: Anthropic takes `image` and `document` natively; the OpenAI
+Chat Completions dialect takes `image`, `audio` and `document`; vLLM takes `image`, `video` and
+`audio`; Ollama takes `image`. Everything outside a set goes through `adapt_parts`.
+
+## `media_utils.py`
+
+Two of the three functions return the **OpenAI content-block shape**, which `media_adapt.py`
+converts into neutral `MediaPart`s:
 
 ```python
 {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}
 ```
 
-This is the internal lingua franca. OpenAI, Perplexity and vLLM consume it directly.
-`AnthropicProvider._to_content_blocks` translates it into Anthropic image blocks, and
-`OllamaProvider` decodes the base64 back to raw bytes. If you add a provider, convert
-*from* this shape rather than inventing another.
-
-## Functions
-
 ### `extract_text_from_pdf_bytes(pdf_bytes: bytes) -> str`
 
-Extracts text with `PyPDF2.PdfReader`, concatenating every page separated by newlines,
-and returns the stripped result. On failure, it logs the error and raises `RuntimeError`.
+Extracts text with `pypdf.PdfReader` (bounded by `MAX_PDF_PAGES` and `MAX_PDF_TEXT_CHARS`), concatenating every page separated by newlines,
+and returns the stripped result. Empty input raises `ValueError`, a missing `pypdf` raises
+`ImportError`, and any extraction failure is logged and raised as `RuntimeError`.
 
 ### `process_video_frames(video_bytes: bytes, frames_per_second: int = 1) -> List[dict]`
 
@@ -50,27 +64,24 @@ Notes and caveats:
 - If OpenCV cannot detect the frame rate it assumes **30 fps**.
 - Unreadable frames are skipped silently.
 - At the default 1 fps a ten-minute video yields ~600 images. Nothing here caps the
-  frame count, so long videos will blow through context limits and cost. Raise
-  `frames_per_second` only deliberately, and consider trimming the clip first.
-- Requires `opencv-python-headless`, the heaviest dependency in the project. Importing
-  this module fails without it, which is why providers import it lazily.
+  frame count, so long videos will blow through context limits and cost. Trim the clip first.
+- Requires `opencv-python-headless`, the heaviest dependency in the project. `cv2` and `pypdf`
+  are imported inside `try/except`, so importing this module works without them; the
+  functions raise `ImportError` when called.
 
 ### `encode_image_base64(image_bytes: bytes, mime_type: str) -> dict`
 
-Wraps image bytes into a single content block as a `data:` URL. Trivially thin, but
-keeps the URL format in one place. The `mime_type` is used verbatim, so pass a real one
-(`image/png`, `image/jpeg`) — it is not sniffed or validated.
+Wraps image bytes into a single content block as a `data:` URL. The `mime_type` is used
+verbatim, so pass a real one (`image/png`, `image/jpeg`): it is not sniffed or validated.
 
 ## Who calls this
 
-`upload_media` in `openai.py`, `anthropic.py`, `ollama.py` and `vllm.py`. Each dispatches
-on mime type: `application/pdf` → text extraction, `image/*` → base64 encode,
-`video/*` → frame extraction, anything else → `bytes.decode('utf-8', errors='ignore')`.
-
-`gemini.py` only uses these under Vertex AI; in API-key mode it uploads to the Files API
-instead. `perplexity.py` uses none of them — it returns a placeholder string for any
-non-text media.
+`media_adapt.adapt_parts` is called by the Anthropic, Ollama, OpenAI Responses and
+`openai_compat` (OpenAI Chat Completions, vLLM, Perplexity) message builders, so each of them
+converts and rejects media the same way. Gemini handles media in its own `media_handler.py`. `upload_media` no longer dispatches on MIME type: the default
+(`LLMProvider.upload_media`) wraps the bytes in an inline `MediaPart`, and Gemini overrides it to
+use its Files API in API-key mode.
 
 ## Dependencies
 
-`opencv-python-headless`, `numpy`, `PyPDF2`. All pinned in the root `requirements.txt`.
+`opencv-python-headless`, `numpy`, `pypdf`. All pinned in the root `requirements.txt`.

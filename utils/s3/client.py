@@ -35,19 +35,10 @@ class S3Client:
         aws_session_token: Optional[str] = None,
     ):
         if not BOTO3_AVAILABLE:
-            raise ImportError(
-                "boto3 is not installed. Please install boto3 to use S3 functionality."
-            )
+            raise ImportError("boto3 is not installed. Please install boto3 to use S3 functionality.")
 
-        self.default_bucket = bucket_name or get_secret(
-            "AWS_S3_BUCKET", raise_error=False
-        )
-        self.client = self._init_client(
-            region_name=region_name,
-            aws_access_key_id=aws_access_key_id,
-            aws_secret_access_key=aws_secret_access_key,
-            aws_session_token=aws_session_token,
-        )
+        self.default_bucket = bucket_name or get_secret("AWS_S3_BUCKET", raise_error=False)
+        self.client = self._init_client(region_name, aws_access_key_id, aws_secret_access_key, aws_session_token)
 
     def _init_client(
         self,
@@ -57,11 +48,7 @@ class S3Client:
         aws_session_token: Optional[str],
     ) -> Any:
         mode = get_logging_mode()
-        region = (
-            region_name
-            or get_secret("AWS_REGION", raise_error=False)
-            or os.getenv("AWS_DEFAULT_REGION")
-        )
+        region = region_name or get_secret("AWS_REGION", raise_error=False) or os.getenv("AWS_DEFAULT_REGION")
 
         if mode == LOGGING_MODE_LAMBDA:
             logger.info("Initializing S3 client in LAMBDA mode via IAM role credentials.")
@@ -71,15 +58,9 @@ class S3Client:
             return boto3.client("s3", **kwargs)
 
         logger.info("Initializing S3 client in NORMAL mode using configured secrets/env.")
-        key_id = aws_access_key_id or get_secret(
-            "AWS_ACCESS_KEY_ID", raise_error=False
-        )
-        secret_key = aws_secret_access_key or get_secret(
-            "AWS_SECRET_ACCESS_KEY", raise_error=False
-        )
-        session_token = aws_session_token or get_secret(
-            "AWS_SESSION_TOKEN", raise_error=False
-        )
+        key_id = aws_access_key_id or get_secret("AWS_ACCESS_KEY_ID", raise_error=False)
+        secret_key = aws_secret_access_key or get_secret("AWS_SECRET_ACCESS_KEY", raise_error=False)
+        session_token = aws_session_token or get_secret("AWS_SESSION_TOKEN", raise_error=False)
 
         kwargs = {}
         if key_id and secret_key:
@@ -95,9 +76,7 @@ class S3Client:
     def _resolve_bucket(self, bucket_name: Optional[str]) -> str:
         target = bucket_name or self.default_bucket
         if not target:
-            raise ValueError(
-                "Bucket name must be provided or configured via default_bucket / AWS_S3_BUCKET."
-            )
+            raise ValueError("Bucket name must be provided or configured via default_bucket / AWS_S3_BUCKET.")
         return target
 
     def upload_file(

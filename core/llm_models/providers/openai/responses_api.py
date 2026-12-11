@@ -1,77 +1,43 @@
 """
-OpenAI Responses API handler.
+OpenAI over the Responses API: the calls themselves.
 """
 
 import inspect
-from typing import Any, Optional, List
-from pydantic import BaseModel
-from core.llm_models.reasoning import join_reasoning
+from dataclasses import replace
+from functools import lru_cache
+from typing import Any, Iterator
 
-RESPONSES_ONLY_PATTERNS: tuple = ("gpt-5.5-pro", "gpt-5-pro")
-
-
-def requires_responses_api(model: str) -> bool:
-    return any(p in model.lower() for p in RESPONSES_ONLY_PATTERNS)
-
-
-def build_responses_input(messages: List[dict]) -> List[dict]:
-    response_input = []
-    for msg in messages:
-        role = msg.get("role", "user")
-        content = msg.get("content", "")
-        if isinstance(content, str):
-            response_input.append({"role": role, "content": [{"type": "input_text", "text": content}]})
-        elif isinstance(content, list):
-            transformed = []
-            for item in content:
-                if item.get("type") == "text":
-                    transformed.append({"type": "input_text", "text": item.get("text", "")})
-                elif item.get("type") == "image_url":
-                    img_url = item.get("image_url")
-                    if isinstance(img_url, dict):
-                        img_url = img_url.get("url")
-                    transformed.append({"type": "input_image", "image_url": img_url})
-            response_input.append({"role": role, "content": transformed})
-    return response_input
+from core.llm_models.providers.openai.responses_builder import build_responses_kwargs
+from core.llm_models.providers.openai.responses_handler import parse_response
+from core.llm_models.providers.openai.responses_stream import stream_response
+from core.llm_models.schemas import GenerationRequest, LLMResponse, StreamEvent
 
 
-def extract_responses_reasoning(response: Any) -> Optional[str]:
-    summaries = []
-    for item in getattr(response, 'output', None) or []:
-        if getattr(item, 'type', '') != 'reasoning':
-            continue
-        for part in getattr(item, 'summary', None) or []:
-            summaries.append(getattr(part, 'text', '') or "")
-    return join_reasoning(summaries)
+@lru_cache(maxsize=1)
+def count_parameters() -> frozenset:
+    """The subset of request parameters the token-counting endpoint accepts."""
+    from openai.resources.responses.input_tokens import InputTokens
+
+    return frozenset(inspect.signature(InputTokens.count).parameters)
 
 
-def responses_api_generate(client: Any, model: str, messages: List[dict], reasoning_effort: Optional[str] = None, max_tokens: Optional[int] = None, structure: Optional[Any] = None, return_reasoning: bool = False):
-    response_input = build_responses_input(messages)
-    response_kwargs = {"model": model, "input": response_input}
+def generate(client: Any, request: GenerationRequest) -> LLMResponse:
+    return parse_response(client.responses.create(**build_responses_kwargs(request)), request)
 
-    reasoning_kwargs = {}
-    if reasoning_effort and isinstance(reasoning_effort, str):
-        reasoning_kwargs["effort"] = reasoning_effort.lower()
-    if return_reasoning:
-        reasoning_kwargs["summary"] = "auto"
-    if reasoning_kwargs:
-        response_kwargs["reasoning"] = reasoning_kwargs
 
-    if max_tokens is not None:
-        response_kwargs["max_output_tokens"] = max_tokens
+def open_stream(client: Any, request: GenerationRequest) -> Any:
+    """Sends the request; any rejection surfaces here, before events flow."""
+    return client.responses.create(**build_responses_kwargs(request))
 
-    if structure:
-        if inspect.isclass(structure) and issubclass(structure, BaseModel):
-            response_kwargs["text"] = {"format": {"type": "json_schema", "name": structure.__name__, "schema": structure.model_json_schema()}}
-        else:
-            response_kwargs["text"] = {"format": {"type": "json_object"}}
 
-    response = client.responses.create(**response_kwargs)
-    output_content = getattr(response, "output_text", None)
-    if not output_content:
-        try:
-            output_content = response.output[0].content[0].text
-        except Exception:
-            output_content = None
+def stream_events(events: Any, request: GenerationRequest) -> Iterator[StreamEvent]:
+    return stream_response(events, request)
 
-    return response, output_content, extract_responses_reasoning(response)
+
+def count_tokens(client: Any, request: GenerationRequest) -> int:
+    # Output-side settings (max_output_tokens, sampling, metadata) do not
+    # change the input count and are rejected by this endpoint.
+    kwargs = build_responses_kwargs(replace(request, stream=False))
+    accepted = count_parameters()
+    result = client.responses.input_tokens.count(**{name: value for name, value in kwargs.items() if name in accepted})
+    return result.input_tokens

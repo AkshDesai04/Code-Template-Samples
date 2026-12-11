@@ -24,6 +24,15 @@ PROVIDER_ALIASES = {
     "vllm": "vllm",
 }
 
+# Bare-name prefixes used only when a model is written without "provider/".
+BARE_NAME_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("gpt", "o1", "o3", "o4", "chatgpt", "text-embedding"), "openai"),
+    (("gemini", "imagen", "veo"), "google"),
+    (("claude", "anthropic"), "anthropic"),
+    (("sonar", "perplexity"), "perplexity"),
+    (("mistral", "phi", "qwen", "deepseek", "codestral", "command", "llama", "gemma"), "ollama"),
+)
+
 
 def split_model_name(model_name: str) -> Tuple[Optional[str], str]:
     """
@@ -45,3 +54,12 @@ def split_model_name(model_name: str) -> Tuple[Optional[str], str]:
 def strip_provider_prefix(model_name: str) -> str:
     """Returns the bare model id the SDK and the pricing table expect."""
     return split_model_name(model_name)[1]
+
+
+def infer_provider(model_name: str) -> Optional[str]:
+    """Guesses the provider of a bare model name from its well-known prefix."""
+    lowered = model_name.lower()
+    for prefixes, provider in BARE_NAME_PREFIXES:
+        if lowered.startswith(prefixes):
+            return provider
+    return None

@@ -1,115 +1,193 @@
-import inspect
-import os
-from abc import ABC, abstractmethod
-from typing import Optional, List, Any, Union
-from pydantic import BaseModel, Field
+"""
+The contract every LLM provider implements.
 
-from utils.logging import get_logger
-from utils.io import read_file
+A provider supplies three things: ``_generate`` and ``_stream`` (turn a
+GenerationRequest into a normalised result) and ``translate_error``. Request
+resolution, retries, tool execution, structured-output parsing, reasoning
+extraction and cost tracking are handled here, once, for all of them.
+"""
+
+import time
+from abc import ABC, abstractmethod
+from dataclasses import replace
+from itertools import chain
+from typing import Any, ClassVar, Iterator, List, Optional, Union
+
+from core.llm_models.capabilities import Capability
+from core.llm_models.errors import ContentFilterError, EmptyResponseError, LLMError
+from core.llm_models.model_names import strip_provider_prefix
+from core.llm_models.judge import JudgeResult  # noqa: F401  (re-exported for callers)
+from core.llm_models.module_loader import prepare_module
+from core.llm_models.provider_features import OptionalFeatures
+from core.llm_models.reasoning import build_result, join_reasoning, split_think_tags
+from core.llm_models.request_resolver import resolve_request
+from core.llm_models.retry import call_with_retry
+from core.llm_models.schemas import GenerationRequest, LLMResponse, MediaPart, Message, StreamEvent, TextPart, Usage
+from core.llm_models.streaming import legacy_stream
+from core.llm_models.structured import parse_structured
+from core.llm_models.tool_loop import run_tool_loop
+from core.llm_models.usage import record_usage
 from core.modules.base import Base as BaseModule
 
-logger = get_logger("LLMProvider")
-
-DEFAULT_RESPONSE_MIME_TYPE = "application/json"
-DEFAULT_PRESENCE_PENALTY = 0.0
-DEFAULT_FREQUENCY_PENALTY = 0.0
-DEFAULT_CANDIDATE_COUNT = 1
-DEFAULT_RETURN_CITATIONS = True
-DEFAULT_RETURN_REASONING = False
-DEFAULT_STREAM = False
-DEFAULT_LOGPROBS = False
+BLOCKED_FINISH_REASONS: frozenset = frozenset({"content_filter", "refusal"})
 
 
-class JudgeResult(BaseModel):
-    score: int = Field(..., description="A score from 1 to 10 evaluating the response quality.")
-    reasoning: str = Field(..., description="Detailed explanation for the assigned score.")
-    improvements: Optional[str] = Field(None, description="Suggestions for improving the response.")
+class LLMProvider(OptionalFeatures, ABC):
+    name: ClassVar[str] = "provider"
+    capabilities: ClassVar[frozenset] = frozenset({Capability.CHAT})
+    # True for providers serving open models that reason inline in <think> tags.
+    inline_reasoning_tags: ClassVar[bool] = False
 
+    prepare_module = staticmethod(prepare_module)
 
-class LLMProvider(ABC):
     def __init__(self, api_key: Optional[str], base_config: BaseModule):
         self.api_key = api_key
-        self.model_name = base_config.model or (base_config.models[0] if getattr(base_config, 'models', None) else None)
-        self.temperature = base_config.temperature
-        self.top_p = base_config.top_p
-        self.top_k = base_config.top_k
-        self.structure = getattr(base_config, 'structure', None)
-        self.stream = getattr(base_config, 'stream', DEFAULT_STREAM)
-        self.service_tier = getattr(base_config, 'service_tier', None)
-        self.logprobs = getattr(base_config, 'logprobs', DEFAULT_LOGPROBS)
-        self.top_logprobs = getattr(base_config, 'top_logprobs', None)
-        
-        self.max_tokens = getattr(base_config, 'max_tokens', None)
-        self.system_prompt = getattr(base_config, 'system_prompt', None)
-        self.presence_penalty = getattr(base_config, 'presence_penalty', DEFAULT_PRESENCE_PENALTY)
-        self.frequency_penalty = getattr(base_config, 'frequency_penalty', DEFAULT_FREQUENCY_PENALTY)
-        self.stop_sequences = getattr(base_config, 'stop_sequences', None)
-        self.seed = getattr(base_config, 'seed', None)
-        self.return_reasoning = getattr(base_config, 'return_reasoning', DEFAULT_RETURN_REASONING)
-        
-        self.candidate_count = getattr(base_config, 'candidate_count', DEFAULT_CANDIDATE_COUNT)
-        self.safety_settings = getattr(base_config, 'safety_settings', None)
-        self.tools = getattr(base_config, 'tools', None)
-        self.return_citations = getattr(base_config, 'return_citations', DEFAULT_RETURN_CITATIONS)
-        self.search_domain_filter = getattr(base_config, 'search_domain_filter', None)
-        self.search_recency_filter = getattr(base_config, 'search_recency_filter', None)
-        
-        self.response_mime_type = getattr(base_config, 'response_mime_type', DEFAULT_RESPONSE_MIME_TYPE)
+        self.base_config = base_config
+        models = getattr(base_config, "models", None)
+        # SDKs and the pricing table expect the bare id, without "provider/".
+        self.model_name = strip_provider_prefix(base_config.model or (models[0] if models else "")) or None
 
-    @staticmethod
-    def prepare_module(module: Any) -> BaseModule:
-        """Shared logic to instantiate a module and load its prompt if necessary."""
-        logger.info(f"Preparing module: {module}")
-        if inspect.isclass(module):
-            try:
-                module_instance = module()
-            except Exception as e:
-                logger.error(f"Failed to instantiate module class '{module.__name__}': {e}")
-                raise RuntimeError(f"Failed to instantiate module class '{module.__name__}': {e}") from e
-        elif isinstance(module, BaseModule):
-            module_instance = module
-        else:
-            logger.error(f"Invalid module type: {type(module)}. Must be subclass or instance of Base.")
-            raise TypeError(f"Module must be subclass or instance of core.modules.base.Base, got {type(module)}")
-
-        if not getattr(module_instance, "prompt", None):
-            prompt_path = getattr(module_instance, "prompt_path", None)
-            if prompt_path:
-                logger.info(f"Loading prompt from: {prompt_path}")
-                try:
-                    module_instance.prompt = read_file(os.path.abspath(prompt_path))
-                except Exception as e:
-                    logger.error(f"Failed to load prompt file from '{prompt_path}': {e}")
-                    raise FileNotFoundError(f"Could not load prompt for module '{type(module_instance).__name__}' from path '{prompt_path}': {e}") from e
-
-        logger.info(f"Module {type(module_instance).__name__} prepared successfully.")
-        return module_instance
+    # ------------------------------------------------------------------
+    # Implemented by each provider
+    # ------------------------------------------------------------------
 
     @abstractmethod
-    def model_response(self, module: Any, uploaded_file: Optional[Any] = None, **kwargs) -> Any:
-        pass
+    def _generate(self, request: GenerationRequest) -> LLMResponse:
+        """Performs one non-streaming call. Raise SDK errors as-is."""
 
     @abstractmethod
-    def upload_media(self, file_bytes: bytes, mime_type: str) -> Any:
-        pass
+    def _stream(self, request: GenerationRequest) -> Iterator[StreamEvent]:
+        """Yields events for one streaming call, ending with a ``done`` event."""
 
     @abstractmethod
-    def embed_content(self, input_content: Union[str, List[str]], **kwargs) -> Union[List[float], List[List[float]]]:
-        pass
+    def translate_error(self, error: Exception) -> LLMError:
+        """Maps an SDK exception onto the shared LLMError hierarchy."""
 
-    def evaluate_response(self, input_prompt: str, generated_output: str, rubric: Optional[str] = None) -> JudgeResult:
-        """Default evaluation using the LLM-as-a-Judge pattern."""
-        judge_prompt = f"""
-        You are an impartial judge evaluating the quality of an AI-generated response.
-        [Original Prompt]: {input_prompt}
-        [AI Generated Response]: {generated_output}
-        [Evaluation Rubric]: {rubric if rubric else "Evaluate based on accuracy, clarity, and adherence to the prompt."}
-        Please provide a score from 1-10, your reasoning, and any suggestions for improvement.
+    # ------------------------------------------------------------------
+    # Generation
+    # ------------------------------------------------------------------
+
+    def build_request(self, module: Any, uploaded_file: Any = None, **kwargs: Any) -> GenerationRequest:
+        request = resolve_request(
+            module, uploaded_file, defaults=self.base_config, default_model=self.model_name, **kwargs
+        )
+        request.model = strip_provider_prefix(request.model)
+        return request
+
+    def generate(self, module: Any, uploaded_file: Any = None, **kwargs: Any) -> LLMResponse:
+        """Runs the call to completion, executing callable tools along the way."""
+        return self.generate_request(self.build_request(module, uploaded_file, **kwargs))
+
+    def stream(self, module: Any, uploaded_file: Any = None, **kwargs: Any) -> Iterator[StreamEvent]:
+        """Streams the call as normalised events; the last one is ``done``."""
+        return self.stream_request(self.build_request(module, uploaded_file, **kwargs))
+
+    def model_response(self, module: Any, uploaded_file: Optional[Any] = None, **kwargs: Any) -> Any:
         """
+        The original convenience call. Returns the parsed object when a
+        structure was requested, otherwise the text; ``[value, reasoning]``
+        when ``return_reasoning`` is set; a generator when streaming; and the
+        full LLMResponse when the model answered with tool calls instead.
+        """
+        request = self.build_request(module, uploaded_file, **kwargs)
+        if request.stream and request.structure is None:
+            return legacy_stream(self.stream_request(request), request.return_reasoning)
 
-        class JudgeModule(BaseModule):
-            prompt: str = judge_prompt
-            structure: Any = JudgeResult
-            model: str = self.model_name
+        response = self.generate_request(request)
+        if response.tool_calls and not response.text:
+            return response
+        value = response.parsed if response.parsed is not None else response.text
+        return build_result(value, response.reasoning, request.return_reasoning)
 
-        return self.model_response(JudgeModule())
+    def generate_request(self, request: GenerationRequest) -> LLMResponse:
+        return run_tool_loop(self._invoke, replace(request, stream=False))
+
+    def stream_request(self, request: GenerationRequest) -> Iterator[StreamEvent]:
+        request = replace(request, stream=True)
+        started = time.monotonic()
+
+        def open_stream() -> tuple:
+            events = self._stream(request)
+            return next(events, None), events
+
+        # Only opening the stream is retried: once output has been delivered
+        # a retry would duplicate it.
+        first, events = call_with_retry(
+            open_stream, translate=self.translate_error,
+            max_attempts=request.max_attempts, description=f"{self.name}/{request.model} stream",
+        )
+        return self._relay(first, events, request, started)
+
+    def _invoke(self, request: GenerationRequest) -> LLMResponse:
+        started = time.monotonic()
+        response = call_with_retry(
+            lambda: self._finalize(self._generate(request), request),
+            translate=self.translate_error,
+            max_attempts=request.max_attempts,
+            description=f"{self.name}/{request.model}",
+        )
+        record_usage(request.module_name, request.model, response.usage, time.monotonic() - started)
+        return response
+
+    def _relay(self, first: Optional[StreamEvent], events: Iterator[StreamEvent],
+               request: GenerationRequest, started: float) -> Iterator[StreamEvent]:
+        usage = Usage()
+        try:
+            for event in chain([] if first is None else [first], events):
+                usage = event.usage or usage
+                yield self._observe(event, request)
+        except LLMError:
+            raise
+        except Exception as error:
+            raise self.translate_error(error) from error
+        finally:
+            # Runs on completion, on error and when the consumer disconnects.
+            record_usage(request.module_name, request.model, usage, time.monotonic() - started)
+
+    def _observe(self, event: StreamEvent, request: GenerationRequest) -> StreamEvent:
+        if event.type == "done" and event.response is not None:
+            self._finalize(event.response, request, strict=False)
+        return event
+
+    def _finalize(self, response: LLMResponse, request: GenerationRequest, strict: bool = True) -> LLMResponse:
+        """Applies the provider-independent post-processing to a response."""
+        response.provider = response.provider or self.name
+        response.model = response.model or request.model
+
+        if response.text and self.inline_reasoning_tags:
+            response.text, inline_reasoning = split_think_tags(response.text)
+            response.reasoning = join_reasoning([response.reasoning, inline_reasoning])
+
+        if strict and response.is_empty and response.finish_reason != "pause":  # a paused turn may be empty
+            if response.finish_reason in BLOCKED_FINISH_REASONS:
+                raise ContentFilterError("The provider declined to produce a response.", provider=self.name)
+            raise EmptyResponseError("The provider returned an empty response.", provider=self.name)
+
+        if request.structure is not None and response.parsed is None and response.text and not response.tool_calls:
+            try:
+                response.parsed = parse_structured(response.text, request.structure, provider=self.name)
+            except LLMError as error:
+                # Truncated output fails the same way every time: do not pay to retry it.
+                error.retryable = response.finish_reason != "length"
+                if strict:
+                    raise
+
+        if response.message is None:
+            content: list = ([TextPart(text=response.text)] if response.text else []) + list(response.tool_calls)
+            response.message = Message(role="assistant", content=content, provider=self.name)
+        return response
+
+    # ------------------------------------------------------------------
+    # Media & evaluation
+    # ------------------------------------------------------------------
+
+    def upload_media(self, file_bytes: bytes, mime_type: str) -> Any:
+        """
+        Prepares media for a later call. The default sends it inline; providers
+        with a Files API override this when uploading is the better route.
+        """
+        return MediaPart.from_bytes(file_bytes, mime_type)
+
+    def embed_content(self, text: Union[str, List[str]], model: Optional[str] = None, dimensions: Optional[int] = None,
+                      task_type: Optional[str] = None, **kwargs: Any) -> Union[List[float], List[List[float]]]:
+        raise self.unsupported(Capability.EMBEDDINGS)
